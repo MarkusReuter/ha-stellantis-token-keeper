@@ -2,7 +2,7 @@
 
 Home Assistant add-on for users of the HACS integration
 [homeassistant-stellantis-vehicles](https://github.com/andreadegiovine/homeassistant-stellantis-vehicles)
-(Peugeot, Citroën, DS, Opel, Vauxhall). It does two things:
+(Peugeot, Citroën, DS, Opel, Vauxhall). It provides three features:
 
 1. **Self-hosted login worker.** The integration's "automatic" OAuth mode posts your
    e-mail and password to a login service that drives the Stellantis web login in a
@@ -19,6 +19,11 @@ Home Assistant add-on for users of the HACS integration
    using the credentials from the add-on options. The result is published as MQTT
    sensors, so you can build notifications on top.
 
+3. **MQTT buttons (0.1.6).** Run a check, test the browser login without
+   saving a new token, or explicitly renew the session. See the
+   [button guide](stellantis_token_keeper/DOCS.md#mqtt-buttons) for prerequisites,
+   test steps and the **Last action** sensor.
+
 ## Upgrading from 0.1.4
 
 - Host port 3000 is now opt-in. If the integration uses the host IP, review
@@ -32,7 +37,7 @@ Home Assistant add-on for users of the HACS integration
 ## Installation
 
 Settings → Add-ons → Add-on Store → ⋮ → Repositories →
-`https://github.com/MarkusReuter/ha-stellantis-token-keeper`
+`https://github.com/rroethof/ha-stellantis-token-keeper`
 
 Then install *Stellantis Token Keeper*, fill in e-mail and password, start it.
 The first build downloads Chromium and takes a few minutes.

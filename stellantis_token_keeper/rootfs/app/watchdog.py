@@ -16,8 +16,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
 
+from oauth_login import OauthBrowserError
 from retry import Cooldown, retry_delay
 from ha_api import HaApi, HaApiError
 
@@ -40,12 +42,15 @@ class ReauthError(RuntimeError):
 
 
 class Watchdog:
-    def __init__(self, settings, ha: HaApi, status):
+    def __init__(self, settings, ha: HaApi, status, worker=None):
         self._settings = settings
         self._ha = ha
         self._status = status
         self._wake = asyncio.Event()
-        self._last_trigger = -60.0
+        self._last_trigger = {}
+        self._worker = worker
+        self._action = None
+        self._busy = False
         # All entries share the same configured credentials.
         self._cooldown = Cooldown(settings.data_dir)
         self._update_timer()
@@ -59,31 +64,132 @@ class Watchdog:
         self._update_timer()
         self._status.reauth_result(False, message)
 
-    def trigger(self) -> None:
-        """Run a check now (e.g. from the HTTP API)."""
+    def trigger(self, action: str = "check_now") -> None:
+        """Receive a button press on the event loop. Never queue a second login."""
+        if self._busy or self._wake.is_set():
+            return
         now = time.monotonic()
-        if now - self._last_trigger >= 60:
-            self._last_trigger = now
-            self._wake.set()
+        if now - self._last_trigger.get(action, -60.0) < 60:
+            self._status.action_result(action, "wait one minute between presses")
+            return
+        self._last_trigger[action] = now
+        self._action = action
+        self._wake.set()
 
     async def run(self) -> None:
-        # First check shortly after start, then on the configured interval.
-        await asyncio.sleep(20)
+        due = time.monotonic() + 20
         while True:
             try:
-                await self.check()
-            except Exception as err:  # noqa: BLE001
-                _LOGGER.exception("Watchdog check failed: %s", err)
-                self._status.check_result(False, f"check failed: {err}")
-            self._wake.clear()
-            try:
-                interval = self._settings.check_interval_seconds
-                remaining = self._cooldown.remaining
-                await asyncio.wait_for(self._wake.wait(), timeout=min(interval, remaining or interval))
+                await asyncio.wait_for(self._wake.wait(), max(0, due - time.monotonic()))
             except asyncio.TimeoutError:
                 pass
+            action = self._action
+            self._action = None
+            self._wake.clear()
+            self._busy = True
+            try:
+                if action:
+                    self._status.action_result(action, "running")
+                if action in ("test_login", "force_reauth"):
+                    result = await self._manual_login(action)
+                else:
+                    await self.check()
+                    result = self._status.last_message
+                if action:
+                    self._status.action_result(action, result)
+            except Exception as err:  # Never include credentials or flow responses in status.
+                _LOGGER.error("Watchdog action failed (%s)", type(err).__name__)
+                if action:
+                    self._status.action_result(action, "failed; check Home Assistant")
+                if action in (None, "check_now"):
+                    self._status.check_result(False, "watchdog check failed")
+            finally:
+                self._busy = False
+            now = time.monotonic()
+            if action in (None, "check_now"):
+                due = now + self._settings.check_interval_seconds
+            if remaining := self._cooldown.remaining:
+                due = min(due, now + remaining)
 
-    # ------------------------------------------------------------------
+    async def _manual_login(self, action: str) -> str:
+        s = self._settings
+        if s.dry_run or not (s.email and s.password):
+            return "disabled in dry-run or without credentials"
+        if self._cooldown.remaining:
+            return "paused; check next_retry"
+        entries = await self._ha.get_entries(DOMAIN)
+        if len(entries) != 1:
+            return "requires exactly one Stellantis entry"
+        entry = entries[0]
+        entry_id = entry["entry_id"]
+        force = action == "force_reauth"
+        pending = await self._find_reauth_flow(entry_id)
+        if pending or entry.get("state") != "loaded":
+            if force and (pending or entry.get("state") in ("setup_error", "setup_retry")):
+                _, message = await self._check_entry(entry, probe=False)
+                return message
+            return "requires a loaded entry without pending re-authentication"
+        self._status.worker_retry = None
+        try:
+            await self._oauth_reconfigure(entry_id, force)
+            if not force:
+                return "browser login succeeded; code discarded"
+            await asyncio.sleep(POST_REAUTH_SETTLE_S)
+            updated = await self._ha.get_entry(DOMAIN, entry_id)
+            if not updated or updated.get("state") != "loaded":
+                raise ReauthError("entry did not load after sign-in")
+        except (ReauthError, HaApiError, OauthBrowserError) as err:
+            message = str(err) if isinstance(err, ReauthError) else "login or Home Assistant request failed"
+            if force:
+                self._failed(message, self._status.worker_retry)
+            return message
+        self._cooldown.record(0)
+        self._update_timer()
+        self._status.reauth_result(True, "re-authenticated")
+        return "re-authenticated, entry loaded"
+
+    async def _oauth_reconfigure(self, entry_id: str, force: bool) -> None:
+        """Use only the OAuth reconfigure flow we opened, never a user's open form."""
+        form = await self._ha.start_reconfigure(DOMAIN, entry_id)
+        flow_id = form.get("flow_id")
+        if not flow_id or form.get("type") != "form":
+            raise ReauthError("reconfiguration unavailable")
+
+        def require_step(step):
+            if (form.get("type") != "form" or form.get("step_id") != step
+                    or form.get("errors") or form.get("flow_id") != flow_id):
+                raise ReauthError(f"expected {step}; check integration compatibility")
+
+        try:
+            require_step("reconfigure")
+            form = await self._ha.post_flow(flow_id, {"reconfigure": "oauth"})
+            require_step("oauth_mode")
+            form = await self._ha.post_flow(flow_id, {"oauth_manual_mode": True})
+            require_step("oauth_manual")
+            link = (form.get("description_placeholders") or {}).get("oauth_link", "")
+            match = re.fullmatch(r"\[[^\]]+\]\((https://[^\s]+)\)", link)
+            if not match:
+                raise ReauthError("missing OAuth link")
+            code = await self._worker.login(match[1], self._settings.email, self._settings.password)
+            if not force:
+                return
+            form = await self._ha.post_flow(flow_id, {"oauth_code": code})
+            require_step("get_access_token")
+            # Preserve the entry's remote command setting, including an explicit False.
+            remote = next((f.get("default") for f in form.get("data_schema", [])
+                           if f.get("name") == "remote_commands"), None)
+            if not isinstance(remote, bool):
+                raise ReauthError("cannot determine remote command setting")
+            form = await self._ha.post_flow(flow_id, {"remote_commands": remote})
+            if form.get("type") != "abort" or form.get("reason") != "reconfigure_successful":
+                raise ReauthError("OAuth reconfiguration did not finish")
+        finally:
+            if form.get("type") == "form":
+                try:
+                    await self._ha.delete_flow(flow_id)
+                except HaApiError as err:
+                    if err.status != 404:
+                        _LOGGER.warning("Could not close the temporary OAuth flow")
 
     async def check(self) -> None:
         _LOGGER.info("Watchdog check started")
@@ -117,12 +223,12 @@ class Watchdog:
         except HaApiError as err:
             _LOGGER.debug("Notification update failed: %s", err)
 
-    async def _check_entry(self, entry: dict) -> tuple[bool, str]:
+    async def _check_entry(self, entry: dict, *, probe=True) -> tuple[bool, str]:
         entry_id = entry["entry_id"]
         state = entry.get("state")
         _LOGGER.info("Entry %s (%s): state=%s reason=%s", entry.get("title"), entry_id, state, entry.get("reason"))
 
-        if state == "loaded" and self._settings.reload_probe:
+        if probe and state == "loaded" and self._settings.reload_probe:
             if self._settings.dry_run:
                 _LOGGER.info("[dry-run] would reload entry %s", entry_id)
             else:

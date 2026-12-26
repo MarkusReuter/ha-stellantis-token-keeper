@@ -58,6 +58,7 @@ class PolicyTests(TestCase):
         publisher._client = Mock()
         publisher._state_topic = "test/state"
         publisher._version = "test"
+        publisher._language = "en"
         publisher._connected = False
         status.attach(publisher)
         status.timer(2000000000, 3)

@@ -103,6 +103,10 @@ class HaApi:
         # to the websocket; config_entries/flow/progress is the replacement.
         return await self.ws_command("config_entries/flow/progress") or []
 
+    async def start_reconfigure(self, domain: str, entry_id: str) -> dict:
+        return await self._request("POST", "/api/config/config_entries/flow",
+                                   json={"handler": domain, "entry_id": entry_id})
+
     async def get_flow(self, flow_id: str) -> dict:
         return await self._request("GET", f"/api/config/config_entries/flow/{flow_id}")
 

@@ -85,12 +85,59 @@ to the host address, clear that option too so the internal URL is used.
 | `reauth_cooldown_hours` | 12 | Default pause after failed automatic login (1–168 hours). |
 | `max_login_attempts` | 3 | Maximum accepted requests per rolling window (1–100). |
 | `login_rate_limit_minutes` | 15 | Length of the rolling window (1–1440 minutes). |
-| `language` | en | Notification heading and guidance (en, nl or de). Technical details remain in English. |
+| `language` | en | Button names, notification heading and guidance (en, nl or de). Technical details remain in English. |
 | `log_level` | info | `debug` logs browser hostnames. |
 | `debug_enabled` | false | Save sensitive diagnostics on login failure. |
 | `worker_url` | auto | URL Home Assistant Core uses to reach the worker. Defaults to the add-on's internal hostname. |
 | `ha_url`, `ha_token` | Supervisor | Override for development outside the Supervisor. |
 | `mqtt_*` | Supervisor | Override the broker; by default the Mosquitto add-on's credentials are used. |
+
+## MQTT buttons
+
+Set up a broker such as Mosquitto and the Home Assistant MQTT integration
+with discovery enabled. Restart the add-on. In **Settings → Devices & services
+→ MQTT → Devices**, open **Stellantis Token Keeper**. No host port is needed.
+Set `language: nl` for the Dutch names below. English and German are also
+available. Existing entity names customized in Home Assistant take precedence.
+
+| Button | Dutch name | What happens |
+|---|---|---|
+| Check now | Controle nu uitvoeren | Run the usual watchdog check, including the configured reload probe. A healthy entry needs no new login. A failed entry may trigger automatic re-authentication. |
+| Test login | Login testen | Start a temporary OAuth reconfiguration and use the configured credentials in Chromium. Discard the authorization code and close the form without submitting it. The integration's stored tokens are left alone. |
+| Force re-authentication | Herauthenticatie forceren | Complete a pending re-authentication or start OAuth reconfiguration for a loaded entry. Submit the code, preserve the current remote command setting during reconfiguration and verify that the entry loads again. This changes the account session. |
+
+### How to test
+
+1. Press **Check now** once. Wait for **Last action** to change from `running`
+   to the check result. If the reload probe is on, allow at least 45 seconds.
+2. With a loaded entry and no pending re-authentication, press **Test login**.
+   Expect `browser login succeeded; code discarded`. This is a real sign-in
+   with Stellantis. It verifies browser access, not token exchange.
+3. Only if you want to replace the current tokens, press **Force re-authentication**.
+   Wait for `re-authenticated, entry loaded` and check the last re-authentication
+   timestamp and vehicle updates. The entry may briefly be unavailable.
+   Finish any required MFA in Home Assistant.
+
+**Last action** is also available as `last_action` in the MQTT state and
+`GET /status`. A successful test does not update the last re-authentication
+timestamp. A failed force attempt can start the normal retry pause.
+
+### Requirements and limits
+
+- Both login buttons require one Stellantis Vehicles entry, matching credentials,
+  no active cooldown and a compatible integration. The OAuth reconfiguration
+  path targets Stellantis Vehicles 2026.12.1 and requires its manual OAuth link.
+  Unsupported forms stop the operation. In dry-run mode both login actions are blocked.
+- A pending sign-in uses the regular watchdog flow and its `remote_commands`
+  option. Complete any existing manual setup before using these buttons.
+- The worker's login limit applies. Presses during an action are ignored, and
+  each button accepts at most one press per minute. Allow the running action
+  to finish before pressing another button.
+- Restrict write access to `stellantis_token_keeper/command/+` to trusted
+  clients. The three topic suffixes are `check_now`, `test_login` and
+  `force_reauth`. Each expects the exact payload `PRESS`, without retain.
+  Stored commands replayed by the broker at subscription time are ignored.
+  Credentials and OAuth codes are never part of these commands.
 
 ## Entities (MQTT discovery)
 
@@ -108,6 +155,7 @@ Additional diagnostics use these keys in MQTT state and `GET /status`:
 
 | Key | Meaning |
 |---|---|
+| `last_action` | Most recent button or manual check result |
 | `worker_available` | HTTP worker started and listening |
 | `consecutive_failures` | Failed automatic attempts since the last success |
 | `cooldown_active` | Automatic retries paused |

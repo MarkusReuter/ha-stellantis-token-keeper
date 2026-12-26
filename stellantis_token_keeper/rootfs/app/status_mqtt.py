@@ -9,6 +9,7 @@ Entities (device "Stellantis Token Keeper"):
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import threading
@@ -17,6 +18,12 @@ from datetime import datetime, timezone
 _LOGGER = logging.getLogger(__name__)
 
 PREFIX = "stellantis_token_keeper"
+BUTTONS = {
+    "check_now": ("Check now", "Controle nu uitvoeren", "Jetzt prüfen"),
+    "test_login": ("Test login", "Login testen", "Anmeldung testen"),
+    "force_reauth": ("Force re-authentication", "Herauthenticatie forceren", "Erneut anmelden"),
+}
+TOPICS = {f"{PREFIX}/command/{key}": key for key in BUTTONS}
 DEVICE = {
     "identifiers": [PREFIX],
     "name": "Stellantis Token Keeper",
@@ -35,6 +42,7 @@ class Status:
     def __init__(self, version: str):
         self.version = version
         self.started = _now()
+        self.last_action = None
         self.last_check: str | None = None
         self.last_check_ok: bool | None = None
         self.last_message: str = "not checked yet"
@@ -70,6 +78,11 @@ class Status:
             self.worker_available = ready
         self._publish()
 
+    def action_result(self, action: str, message: str):
+        with self._lock:
+            self.last_action = f"{action}: {message}"[:250]
+        self._publish()
+
     def check_result(self, ok: bool, message: str) -> None:
         with self._lock:
             self.last_check = _now()
@@ -102,6 +115,7 @@ class Status:
         with self._lock:
             return {
                 "version": self.version,
+                "last_action": self.last_action,
                 "worker_available": "ON" if self.worker_available else "OFF",
                 "consecutive_failures": self.failures,
                 "cooldown_active": "ON" if self.retry_at else "OFF",
@@ -128,13 +142,18 @@ class Status:
 
 
 class MqttPublisher:
-    def __init__(self, host: str, port: int, username: str | None, password: str | None, version: str):
+    def __init__(self, host: str, port: int, username: str | None, password: str | None, version: str,
+                 callback, language: str):
         import paho.mqtt.client as mqtt
 
         self._client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=PREFIX)
         if username:
             self._client.username_pw_set(username, password)
         self._client.will_set(f"{PREFIX}/availability", "offline", retain=True)
+        self._loop = asyncio.get_running_loop()
+        self._callback = callback
+        self._language = language
+        self._client.on_message = self._on_message
         self._client.on_connect = self._on_connect
         self._version = version
         self._state_topic = f"{PREFIX}/state"
@@ -143,12 +162,18 @@ class MqttPublisher:
         self._client.connect_async(host, port, keepalive=60)
         self._client.loop_start()
 
+    def _on_message(self, client, userdata, message):
+        action = TOPICS.get(message.topic)
+        if action and not message.retain and not message.dup and message.payload == b"PRESS":
+            self._loop.call_soon_threadsafe(self._callback, action)
+
     def _on_connect(self, client, userdata, flags, reason_code, properties=None) -> None:
         if reason_code != 0:
             _LOGGER.warning("MQTT connect failed: %s", reason_code)
             return
         self._connected = True
         _LOGGER.info("MQTT connected, publishing discovery")
+        client.subscribe([(topic, 0) for topic in TOPICS])
         self._publish_discovery()
         if self._latest is not None:
             self.publish_state(self._latest)
@@ -166,10 +191,17 @@ class MqttPublisher:
                        "support_url": "https://github.com/MarkusReuter/ha-stellantis-token-keeper"},
             **extra,
         }
+        if component == "button":
+            del payload["state_topic"]
         self._client.publish(f"homeassistant/{component}/{PREFIX}/{key}/config", json.dumps(payload), retain=True)
 
     def _publish_discovery(self) -> None:
+        language = {"nl": 1, "de": 2}.get(self._language, 0)
+        for topic, key in TOPICS.items():
+            self._discovery("button", key, BUTTONS[key][language],
+                            {"command_topic": topic, "payload_press": "PRESS", "retain": False})
         for kind, key, label, attrs in (
+            ("sensor", "last_action", "Last action", {}),
             ("binary_sensor", "worker_available", "Login worker", {"device_class": "connectivity"}),
             ("binary_sensor", "cooldown_active", "Cooldown active", {}),
             ("sensor", "consecutive_failures", "Consecutive re-authentication failures", {}),

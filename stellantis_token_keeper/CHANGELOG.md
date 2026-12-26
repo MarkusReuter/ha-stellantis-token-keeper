@@ -1,3 +1,9 @@
+## 0.1.6
+
+- Add MQTT discovery buttons for an immediate check, a browser login test and forced re-authentication.
+- Show the latest action result via MQTT and the status API. Provide English, Dutch and German button names.
+- Serialize actions with watchdog checks and ignore replayed commands. Login actions respect the cooldown and worker limits.
+
 ## 0.1.5
 
 - Make host port 3000 optional and check the worker through Docker HEALTHCHECK.

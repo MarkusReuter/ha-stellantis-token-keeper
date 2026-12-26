@@ -80,6 +80,26 @@ class LoginWorker:
             self._status.worker_result(True, time.monotonic() - started)
             return code
 
+    async def login(self, url: str, email: str, password: str) -> str:
+        if not isinstance(url, str) or not _url_allowed(url):
+            _LOGGER.warning("Rejected login request: URL not allowed")
+            raise OauthBrowserError("URL not allowed")
+        # No await between checking the limit and reserving a slot.
+        now = time.monotonic()
+        window = self._settings.login_rate_limit_minutes * 60
+        while self._attempts and self._attempts[0] + window <= now:
+            self._attempts.popleft()
+        if len(self._attempts) >= self._settings.max_login_attempts:
+            seconds = math.ceil(self._attempts[0] + window - now)
+            self._status.worker_retry = seconds
+            raise OauthBrowserError("Too many login requests", 429, str(seconds))
+        if self._lock.locked():
+            self._status.worker_retry = 30
+            raise OauthBrowserError("Login already in progress", 429, "30")
+        self._attempts.append(now)
+        _LOGGER.info("Login request at %s", urlsplit(url).hostname)
+        return await self.get_code(url, email, password)
+
     async def handle_login(self, request: web.Request) -> web.Response:
         try:
             payload = await request.json()
@@ -92,25 +112,8 @@ class LoginWorker:
         password = payload.get("password")
         if not all(isinstance(value, str) and value for value in (url, email, password)):
             return self._error("Missing required params (url, email, password)", 400)
-        if not isinstance(url, str) or not _url_allowed(url):
-            _LOGGER.warning("Rejected login request: URL not allowed")
-            return self._error("URL not allowed", 400)
-        # No await between checking the limit and reserving a slot.
-        now = time.monotonic()
-        window = self._settings.login_rate_limit_minutes * 60
-        while self._attempts and self._attempts[0] + window <= now:
-            self._attempts.popleft()
-        if len(self._attempts) >= self._settings.max_login_attempts:
-            seconds = math.ceil(self._attempts[0] + window - now)
-            self._status.worker_retry = seconds
-            return self._error("Too many login requests", 429, seconds)
-        if self._lock.locked():
-            self._status.worker_retry = 30
-            return self._error("Login already in progress", 429, 30)
-        self._attempts.append(now)
-        _LOGGER.info("Login request at %s", urlsplit(url).hostname)
         try:
-            code = await self.get_code(url, email, password)
+            code = await self.login(url, email, password)
         except OauthBrowserError as err:
             _LOGGER.warning("Login failed: %s", err)
             if err.status == 429:
