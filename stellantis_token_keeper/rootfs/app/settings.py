@@ -24,6 +24,11 @@ class Settings:
     reload_probe: bool = True
     remote_commands: bool = False
     login_timeout_seconds: float = 90
+    reauth_cooldown_hours: int = 12
+    max_login_attempts: int = 3
+    login_rate_limit_minutes: int = 15
+    language: str = 'en'
+    debug_enabled: bool = False
     log_level: str = "info"
     worker_port: int = 3000
     # URL under which Home Assistant Core reaches the worker. Inside the hassio
@@ -42,7 +47,9 @@ class Settings:
         return float(self.check_interval_hours) * 3600
 
     @property
-    def debug_dir(self) -> str:
+    def debug_dir(self) -> str | None:
+        if not self.debug_enabled:
+            return None
         return os.path.join(self.data_dir, "oauth_debug")
 
 
@@ -83,6 +90,11 @@ def load(options_path: str, dry_run: bool = False) -> Settings:
         reload_probe=bool(opt.get("reload_probe", True)),
         remote_commands=bool(opt.get("remote_commands", False)),
         login_timeout_seconds=float(opt.get("login_timeout_seconds", 90)),
+        reauth_cooldown_hours=int(opt.get("reauth_cooldown_hours", 12)),
+        max_login_attempts=int(opt.get("max_login_attempts", 3)),
+        login_rate_limit_minutes=int(opt.get("login_rate_limit_minutes", 15)),
+        language=str(opt.get("language", 'en')),
+        debug_enabled=opt.get("debug_enabled") is True,
         log_level=str(opt.get("log_level", "info")),
         worker_port=port,
         worker_url=worker_url.rstrip("/"),

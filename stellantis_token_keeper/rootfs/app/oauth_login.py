@@ -19,7 +19,6 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-import re
 import time
 from urllib.parse import parse_qs, urlsplit
 
@@ -34,7 +33,13 @@ SEL_AUTHORIZE = "#cvs_from input[type='submit']"
 # Inline error of the Gigya login form (wrong password, locked account, ...).
 SEL_FORM_ERROR = "#gigya-login-form .gigya-error-msg-active, #gigya-login-form .gigya-error-display-active"
 
-APP_SCHEME_PREFIX = "mym"
+_SCHEMES = {
+    "idpcvs.peugeot.com": "mymap",
+    "idpcvs.citroen.com": "mymacsdk",
+    "idpcvs.driveds.com": "mymdssdk",
+    "idpcvs.opel.com": "mymopsdk",
+    "idpcvs.vauxhall.co.uk": "mymvxsdk",
+}
 CLOSE_TIMEOUT_S = 10.0
 
 CHROMIUM_ARGS = [
@@ -48,23 +53,59 @@ CHROMIUM_ARGS = [
 
 
 class OauthBrowserError(RuntimeError):
-    pass
+    def __init__(self, message, status=None, retry_after=None, *, network=False):
+        self.network = network
+        super().__init__(message)
+        self.status = status
+        self.retry_after = retry_after
 
 
-def _code_from_url(url: str) -> str | None:
-    if not url or not url.lower().startswith(APP_SCHEME_PREFIX):
+def _trusted_page(url: str, host: str) -> bool:
+    if not url.isprintable() or "\\" in url or " " in url:
+        return False
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return False
+    return (parts.scheme == "https" and parts.netloc.isascii()
+            and parts.netloc.lower() in (host, host + ":443") and host in _SCHEMES)
+
+
+def _url_allowed(url: str) -> bool:
+    try:
+        parts = urlsplit(url)
+        if not _trusted_page(url, parts.hostname or "") or "#" in url or parts.path != "/am/oauth2/authorize":
+            return False
+        redirects = parse_qs(parts.query, keep_blank_values=True).get("redirect_uri", [])
+        if not redirects:
+            return True
+        target = urlsplit(redirects[0])
+        return (len(redirects) == 1 and target.scheme == _SCHEMES[parts.hostname]
+                and target.netloc == "oauth2redirect" and not target.query and not target.fragment
+                and target.path.startswith("/") and target.path[1:].isascii()
+                and target.path[1:].isalpha() and len(target.path) == 3)
+    except ValueError:
+        return False
+
+
+def _code_from_url(url: str, scheme: str, expected: str | None) -> str | None:
+    try:
+        parts = urlsplit(url)
+        if parts.scheme != scheme or parts.netloc != "oauth2redirect":
+            return None
+        if expected and parts.path != urlsplit(expected).path:
+            return None
+        return parse_qs(parts.query).get("code", [None])[0]
+    except ValueError:
         return None
-    query = urlsplit(url).query
-    return parse_qs(query).get("code", [None])[0]
 
 
 def redact(url: str) -> str:
-    """URL without query values for logging (the code must not end up in logs)."""
-    if not url:
-        return ""
-    parts = urlsplit(url)
-    keys = "&".join(f"{k}=…" for k in parse_qs(parts.query)) if parts.query else ""
-    return parts._replace(query=keys).geturl()
+    """Keep only the host for diagnostics."""
+    try:
+        return urlsplit(url).hostname or "<no host>"
+    except ValueError:
+        return "<invalid URL>"
 
 
 async def _bounded(coro, timeout: float, what: str) -> None:
@@ -82,14 +123,19 @@ async def fetch_oauth_code(oauth_url: str, email: str, password: str,
     """Return the OAuth authorization code for the given credentials.
 
     ``locale``: browser locale (e.g. ``de-DE``). ``debug_dir``: if set, a
-    screenshot and the final URL are written there when no code could be
+    screenshot and page source are written there when no code could be
     captured. ``on_event(source, url)`` is called for every URL seen.
     """
     try:
-        from playwright.async_api import async_playwright
+        from playwright.async_api import TimeoutError as PlaywrightTimeout, async_playwright
     except ImportError as err:  # pragma: no cover
         raise OauthBrowserError("playwright is not installed") from err
 
+    if not _url_allowed(oauth_url):
+        raise OauthBrowserError("Untrusted authorization URL")
+    origin = urlsplit(oauth_url)
+    host = origin.hostname
+    callback = parse_qs(origin.query).get("redirect_uri", [None])[0]
     loop = asyncio.get_running_loop()
     code_future: asyncio.Future[str] = loop.create_future()
     started = time.monotonic()
@@ -100,27 +146,15 @@ async def fetch_oauth_code(oauth_url: str, email: str, password: str,
         _LOGGER.debug("[%5.1fs] %-16s %s", time.monotonic() - started, source, redact(url))
         if on_event:
             on_event(source, url)
-        code = _code_from_url(url)
+        code = _code_from_url(url, _SCHEMES[host], callback)
         if code and not code_future.done():
             code_future.set_result(code)
 
     failure_future: asyncio.Future[str] = loop.create_future()
 
-    async def log_body(response) -> None:
-        # The IdP's own login step: its JSON answer carries the failure reason.
-        try:
-            text = _redact_tokens(await response.text())
-        except Exception as err:  # noqa: BLE001
-            text = f"<unreadable: {err}>"
-        _LOGGER.debug("authenticate -> %s %s", response.status, text[:800])
-        if on_event:
-            on_event(f"authenticate {response.status}", text[:300])
-
     def on_response(response) -> None:
         if 300 <= response.status < 400:
             seen("response-location", response.headers.get("location", ""))
-        if "/json/authenticate" in response.url:
-            loop.create_task(log_body(response))
 
     def on_navigated(frame) -> None:
         seen("framenavigated", frame.url)
@@ -131,27 +165,61 @@ async def fetch_oauth_code(oauth_url: str, email: str, password: str,
     browser = None
     page = None
     try:
-        browser = await _launch(pw)
+        # Only retry a crash before any credentials can have been submitted.
+        for attempt in range(2):
+            try:
+                browser = await _launch(pw)
+                break
+            except Exception:
+                if attempt:
+                    raise
         context = await browser.new_context(viewport={"width": 1280, "height": 720},
                                             locale=locale or "en-US")
         page = await context.new_page()
+        async def guard(route):
+            request = route.request
+            if (request.is_navigation_request() and request.frame == page.main_frame
+                    and not _trusted_page(request.url, host)):
+                await route.abort()
+                return
+            await route.continue_()
+
+        await page.route("**/*", guard)
+
+        def require_origin():
+            # Playwright routing sees only the first request of an HTTP redirect chain.
+            if not _trusted_page(page.url, host):
+                raise OauthBrowserError("Untrusted login redirect")
+
         page.on("request", lambda r: seen("request", r.url))
         page.on("requestfailed", lambda r: seen("requestfailed", r.url))
         page.on("response", on_response)
         page.on("framenavigated", on_navigated)
-        page.on("console", lambda m: _LOGGER.debug("console %s: %s", m.type, m.text[:300]))
 
         ms = int(timeout_s * 1000)
         _LOGGER.debug("Opening OAuth page")
-        await page.goto(oauth_url, wait_until="domcontentloaded", timeout=ms)
+        try:
+            response = await page.goto(oauth_url, wait_until="domcontentloaded", timeout=ms)
+        except Exception as err:
+            if "net::ERR_" in str(err) or isinstance(err, (TimeoutError, PlaywrightTimeout)):
+                raise OauthBrowserError("Identity provider connection failed", network=True) from err
+            raise
+        require_origin()
+        if response and response.status >= 400:
+            raise OauthBrowserError("Identity provider unavailable", response.status,
+                                    response.headers.get("retry-after"))
         await page.wait_for_selector(SEL_EMAIL, timeout=ms)
+        require_origin()
         await page.fill(SEL_EMAIL, email)
+        require_origin()
         await page.fill(SEL_PASSWORD, password)
+        require_origin()
         await page.click(SEL_SUBMIT)
         _LOGGER.debug("Credentials submitted, waiting for consent form or app redirect")
 
         async def wait_consent() -> None:
             await page.wait_for_selector(SEL_AUTHORIZE, timeout=ms)
+            require_origin()
             await page.click(SEL_AUTHORIZE)
             _LOGGER.debug("Consent submitted, waiting for app redirect")
 
@@ -176,17 +244,17 @@ async def fetch_oauth_code(oauth_url: str, email: str, password: str,
                 timeout=timeout_s, return_when=asyncio.FIRST_COMPLETED)
             if failure_future.done():
                 await _dump_debug(page, debug_dir)
-                raise OauthBrowserError(f"Stellantis IdP rejected the login: {await _page_text(page)}")
+                raise OauthBrowserError("Stellantis IdP rejected the login")
             if error_task in done and not error_task.exception() and not code_future.done():
                 await _dump_debug(page, debug_dir)
-                raise OauthBrowserError(f"Login form error: {error_task.result()}")
+                raise OauthBrowserError("Login form error")
             if not code_future.done():
                 if not done:
                     await _dump_debug(page, debug_dir)
                     raise OauthBrowserError("Neither consent form nor redirect appeared (timeout)")
                 if consent_task in done and consent_task.exception():
                     await _dump_debug(page, debug_dir)
-                    raise OauthBrowserError(f"Login or consent form not found: {consent_task.exception()}")
+                    raise OauthBrowserError("Login or consent form not found")
                 # Consent clicked: give the redirect the remaining time (at least a few seconds).
                 remaining = max(10.0, timeout_s - (time.monotonic() - started))
                 try:
@@ -194,7 +262,7 @@ async def fetch_oauth_code(oauth_url: str, email: str, password: str,
                 except asyncio.TimeoutError as err:
                     await _dump_debug(page, debug_dir)
                     if failure_future.done():
-                        raise OauthBrowserError(f"Stellantis IdP rejected the login: {await _page_text(page)}") from err
+                        raise OauthBrowserError("Stellantis IdP rejected the login") from err
                     raise OauthBrowserError("No authorization code captured (timeout)") from err
             return code_future.result()
         finally:
@@ -223,21 +291,6 @@ async def _launch(pw):
         return browser
 
 
-_TOKEN_RE = re.compile(r'("(?:authId|tokenId|token|code|password|IDToken\d|input)"\s*:\s*")([^"]{6,})"')
-
-
-def _redact_tokens(text: str) -> str:
-    return _TOKEN_RE.sub(lambda m: f'{m.group(1)}{m.group(2)[:6]}…"', text)
-
-
-async def _page_text(page) -> str:
-    try:
-        text = await asyncio.wait_for(page.inner_text("body"), 10)
-        return " ".join(text.split())[:400]
-    except Exception as err:  # noqa: BLE001
-        return f"<no page text: {err}>"
-
-
 async def _dump_debug(page, debug_dir: str | None) -> None:
     if not page:
         return
@@ -248,7 +301,7 @@ async def _dump_debug(page, debug_dir: str | None) -> None:
             os.makedirs(debug_dir, exist_ok=True)
             await asyncio.wait_for(page.screenshot(path=os.path.join(debug_dir, "oauth_last_page.png")), 10)
             with open(os.path.join(debug_dir, "oauth_last_page.txt"), "w", encoding="utf-8") as f:
-                f.write(final_url + "\n")
+                f.write(redact(final_url) + "\n")
                 f.write(await asyncio.wait_for(page.content(), 10))
             _LOGGER.warning("Screenshot and page source written to %s", debug_dir)
     except Exception as err:  # noqa: BLE001
@@ -266,7 +319,7 @@ def _cli() -> None:  # pragma: no cover - manual diagnostics
     parser.add_argument("--password", default=None, help="Asked interactively when omitted")
     parser.add_argument("--locale", default="de-DE")
     parser.add_argument("--timeout", type=float, default=90.0)
-    parser.add_argument("--debug-dir", default="oauth_debug")
+    parser.add_argument("--debug-dir", default=None)
     args = parser.parse_args()
 
     logging.basicConfig(level=logging.DEBUG, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -281,7 +334,7 @@ def _cli() -> None:  # pragma: no cover - manual diagnostics
         except OauthBrowserError as err:
             print("FEHLER:", err)
             code = None
-        print("\nGesehene URLs (Query-Werte maskiert):")
+        print("\nGesehene Hosts:")
         for source, seen_url in events:
             print(f"  {source:16s} {redact(seen_url)}")
         print("\nErgebnis:", "Code erhalten (%d Zeichen)" % len(code) if code else "kein Code")

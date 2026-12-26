@@ -46,11 +46,28 @@ class Status:
         self.last_login_seconds: float | None = None
         self.login_ok_count = 0
         self.login_fail_count = 0
+        self.worker_retry: int | None = None
+        self.worker_available = False
+        self.failures = 0
+        self.retry_at: str | None = None
+        self.last_error: str | None = None
         self._publisher: MqttPublisher | None = None
         self._lock = threading.Lock()
 
     def attach(self, publisher: "MqttPublisher | None") -> None:
         self._publisher = publisher
+        self._publish()
+
+    def timer(self, until: float, failures: int):
+        with self._lock:
+            self.retry_at = (datetime.fromtimestamp(until, timezone.utc).isoformat(timespec="seconds")
+                             if until else None)
+            self.failures = failures
+        self._publish()
+
+    def available(self, ready: bool):
+        with self._lock:
+            self.worker_available = ready
         self._publish()
 
     def check_result(self, ok: bool, message: str) -> None:
@@ -64,6 +81,8 @@ class Status:
         with self._lock:
             if ok:
                 self.last_reauth = _now()
+            if not ok:
+                self.last_error = message[:250]
             self.last_reauth_ok = ok
             self.last_reauth_message = message[:250]
         self._publish()
@@ -83,6 +102,11 @@ class Status:
         with self._lock:
             return {
                 "version": self.version,
+                "worker_available": "ON" if self.worker_available else "OFF",
+                "consecutive_failures": self.failures,
+                "cooldown_active": "ON" if self.retry_at else "OFF",
+                "next_retry": self.retry_at,
+                "last_error": self.last_error,
                 "started": self.started,
                 "problem": "ON" if self.last_check_ok is False else "OFF",
                 "last_check": self.last_check,
@@ -115,6 +139,7 @@ class MqttPublisher:
         self._version = version
         self._state_topic = f"{PREFIX}/state"
         self._connected = False
+        self._latest = None
         self._client.connect_async(host, port, keepalive=60)
         self._client.loop_start()
 
@@ -125,6 +150,8 @@ class MqttPublisher:
         self._connected = True
         _LOGGER.info("MQTT connected, publishing discovery")
         self._publish_discovery()
+        if self._latest is not None:
+            self.publish_state(self._latest)
         client.publish(f"{PREFIX}/availability", "online", retain=True)
 
     def _discovery(self, component: str, key: str, name: str, extra: dict) -> None:
@@ -142,6 +169,15 @@ class MqttPublisher:
         self._client.publish(f"homeassistant/{component}/{PREFIX}/{key}/config", json.dumps(payload), retain=True)
 
     def _publish_discovery(self) -> None:
+        for kind, key, label, attrs in (
+            ("binary_sensor", "worker_available", "Login worker", {"device_class": "connectivity"}),
+            ("binary_sensor", "cooldown_active", "Cooldown active", {}),
+            ("sensor", "consecutive_failures", "Consecutive re-authentication failures", {}),
+            ("sensor", "next_retry", "Next retry allowed", {"device_class": "timestamp"}),
+            ("sensor", "last_error", "Last re-authentication error", {}),
+        ):
+            self._discovery(kind, key, label, {"entity_category": "diagnostic",
+                            "value_template": "{{ value_json." + key + " }}", **attrs})
         self._discovery("binary_sensor", "problem", "Problem",
                         {"device_class": "problem", "value_template": "{{ value_json.problem }}"})
         self._discovery("sensor", "last_check", "Letzte Prüfung",
@@ -157,6 +193,7 @@ class MqttPublisher:
                          "json_attributes_topic": self._state_topic})
 
     def publish_state(self, state: dict) -> None:
+        self._latest = state
         if not self._connected:
             return
         self._client.publish(self._state_topic, json.dumps(state), retain=True)

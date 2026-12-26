@@ -18,6 +18,7 @@ import asyncio
 import logging
 import time
 
+from retry import Cooldown, retry_delay
 from ha_api import HaApi, HaApiError
 
 _LOGGER = logging.getLogger(__name__)
@@ -27,6 +28,11 @@ NOTIFICATION_ID = "stellantis_token_keeper"
 RELOAD_SETTLE_S = 45
 POST_REAUTH_SETTLE_S = 30
 MAX_FLOW_STEPS = 12
+NOTIFICATIONS = {
+    "en": ("Automatic sign-in failed", "Check credentials or complete the login in Home Assistant."),
+    "nl": ("Automatisch aanmelden mislukt", "Controleer je inloggegevens of rond de aanmelding af in Home Assistant."),
+    "de": ("Automatische Neuanmeldung fehlgeschlagen", "Zugangsdaten prüfen oder Anmeldung in Home Assistant abschließen."),
+}
 
 
 class ReauthError(RuntimeError):
@@ -39,10 +45,26 @@ class Watchdog:
         self._ha = ha
         self._status = status
         self._wake = asyncio.Event()
+        self._last_trigger = -60.0
+        # All entries share the same configured credentials.
+        self._cooldown = Cooldown(settings.data_dir)
+        self._update_timer()
+
+    def _update_timer(self):
+        self._status.timer(self._cooldown.until if self._cooldown.remaining else 0,
+                           self._cooldown.failures)
+
+    def _failed(self, message: str, delay: int | None = None):
+        self._cooldown.record(delay or self._settings.reauth_cooldown_hours * 3600)
+        self._update_timer()
+        self._status.reauth_result(False, message)
 
     def trigger(self) -> None:
         """Run a check now (e.g. from the HTTP API)."""
-        self._wake.set()
+        now = time.monotonic()
+        if now - self._last_trigger >= 60:
+            self._last_trigger = now
+            self._wake.set()
 
     async def run(self) -> None:
         # First check shortly after start, then on the configured interval.
@@ -55,7 +77,9 @@ class Watchdog:
                 self._status.check_result(False, f"check failed: {err}")
             self._wake.clear()
             try:
-                await asyncio.wait_for(self._wake.wait(), timeout=self._settings.check_interval_seconds)
+                interval = self._settings.check_interval_seconds
+                remaining = self._cooldown.remaining
+                await asyncio.wait_for(self._wake.wait(), timeout=min(interval, remaining or interval))
             except asyncio.TimeoutError:
                 pass
 
@@ -63,6 +87,7 @@ class Watchdog:
 
     async def check(self) -> None:
         _LOGGER.info("Watchdog check started")
+        self._update_timer()
         entries = await self._ha.get_entries(DOMAIN)
         if not entries:
             self._status.check_result(False, "no stellantis_vehicles config entry found")
@@ -85,9 +110,10 @@ class Watchdog:
             if all_ok:
                 await self._ha.dismiss_notification(NOTIFICATION_ID)
             else:
+                title, advice = NOTIFICATIONS[self._settings.language]
                 await self._ha.persistent_notification(
                     NOTIFICATION_ID, "Stellantis Token Keeper",
-                    f"Automatische Neuanmeldung fehlgeschlagen: {summary}")
+                    f"{title}. {advice}\n\n{summary}")
         except HaApiError as err:
             _LOGGER.debug("Notification update failed: %s", err)
 
@@ -126,20 +152,33 @@ class Watchdog:
         if self._settings.dry_run:
             return False, f"[dry-run] would re-authenticate (state={state}, flow={'yes' if flow else 'no'})"
 
+        remaining = self._cooldown.remaining
+        if remaining > 0:
+            return False, f"re-authentication paused for {remaining / 3600:.1f} h after a failed attempt"
+
         try:
+            self._status.worker_retry = None
             await self._reauth(entry_id, flow)
+            await asyncio.sleep(POST_REAUTH_SETTLE_S)
+            entry = await self._ha.get_entry(DOMAIN, entry_id) or {}
         except (ReauthError, HaApiError) as err:
             _LOGGER.error("Re-authentication failed: %s", err)
-            self._status.reauth_result(False, str(err))
+            delay = self._status.worker_retry
+            if isinstance(err, HaApiError):
+                if isinstance(err.__cause__, (TimeoutError, OSError)) or err.status is None:
+                    delay = 900
+                else:
+                    delay = retry_delay(err.status, err.retry_after, self._settings.reauth_cooldown_hours * 3600)
+            self._failed(str(err), delay)
             return False, f"re-authentication failed: {err}"
 
-        await asyncio.sleep(POST_REAUTH_SETTLE_S)
-        entry = await self._ha.get_entry(DOMAIN, entry_id) or {}
         state = entry.get("state")
         if state == "loaded":
+            self._cooldown.record(0)
+            self._update_timer()
             self._status.reauth_result(True, "re-authenticated")
             return True, "re-authenticated, entry loaded"
-        self._status.reauth_result(False, f"entry state after reauth: {state} {entry.get('reason')}")
+        self._failed(f"entry state after reauth: {state}", self._status.worker_retry)
         return False, f"re-authentication done but entry is {state}: {entry.get('reason')}"
 
     # ------------------------------------------------------------------
@@ -179,7 +218,7 @@ class Watchdog:
                 if reason == "reauth_successful":
                     _LOGGER.info("Reauth flow finished successfully in %.0fs", time.monotonic() - started)
                     return
-                raise ReauthError(f"flow aborted: {reason} {current.get('description_placeholders') or ''}")
+                raise ReauthError(f"flow aborted: {reason}")
             if kind == "create_entry":
                 _LOGGER.info("Reauth flow created entry")
                 return
@@ -218,8 +257,7 @@ class Watchdog:
         if step == "get_access_token":
             return {"remote_commands": bool(s.remote_commands)}
         if step == "otp":
-            # SMS code + PIN: cannot be automated. The flow stays open for the UI.
-            return None
+            raise ReauthError("MFA required (otp). Complete the SMS and PIN step in Home Assistant.")
         if step == "options":
             return self._defaults(form)
         if step == "oauth_manual":

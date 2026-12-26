@@ -12,7 +12,7 @@ ENV LANG=C.UTF-8 \
 
 # Debian base (not Alpine): Playwright's Chromium needs glibc.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends python3 python3-pip \
+    && apt-get install -y --no-install-recommends python3 python3-pip libatomic1 \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
@@ -25,4 +25,6 @@ COPY rootfs/ /
 RUN chmod +x /run.sh
 
 EXPOSE 3000
+HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
+    CMD python3 -c "from urllib.request import urlopen; urlopen('http://127.0.0.1:3000/health', timeout=3).close()"
 CMD ["/run.sh"]

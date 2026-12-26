@@ -20,9 +20,14 @@ code out of the browser's developer tools.
 
 **Login worker** (port 3000): `POST /` with `{"url", "email", "password"}` opens the
 Stellantis login page in a headless Chromium, signs in, confirms the consent form and
-returns `{"code": "…"}`, exactly like the upstream worker. Enter
-`http://<ha-ip>:3000` as *Login service URL* in the integration's dialog and the
-automatic mode works from any device, including the phone.
+returns `{"code": "…"}`, exactly like the upstream worker.
+
+The worker accepts HTTPS authorization URLs on the integration's five identity
+hosts (Peugeot, Citroën, DS, Opel and Vauxhall). It checks the page origin
+before filling credentials or clicking submit and consent. The OAuth callback
+must match the brand and, when supplied, the requested country path.
+Cross-origin browser access is disabled. The API is intended for Home Assistant
+Core, not for direct calls from a dashboard running in a web browser.
 
 **Watchdog**: every `check_interval_hours`
 
@@ -33,6 +38,41 @@ automatic mode works from any device, including the phone.
    credentials from the options, remote commands as configured,
 3. publishes the result as MQTT entities and, on failure, as a persistent notification.
 
+### Retry timing
+
+After a failed automatic login or unsuccessful verification, the watchdog waits
+12 hours by default. It checks again at the end of the pause even if the normal
+interval is longer. All entries use the same credentials and share the pause.
+The deadline and consecutive failure count are stored in `/data/reauth.json`
+across restarts. A successful automatic login resets both.
+
+| Failure | Response |
+|---|---|
+| Credentials rejected or MFA needed | Check credentials or finish the pending flow in Home Assistant. The configured pause applies. |
+| Connection failure during sign-in | Retry after 15 minutes. |
+| HTTP 5xx from the authorization page or Home Assistant | Retry after one hour. |
+| HTTP 429 or 503 with a valid Retry-After header | Wait for the specified interval or HTTP date. |
+| Browser launch fails | Retry launch once, before entering credentials. |
+
+Direct worker requests use a separate rolling limit. The limit covers all
+clients together and resets on restart. A busy worker returns HTTP 429 with
+`Retry-After` instead of queuing more passwords. Health checks remain available.
+
+## Network settings
+
+The worker listens on port 3000 inside the add-on. Automatic re-authentication
+uses the internal network. Docker checks `/health` on loopback. Leave the host port
+blank unless you need access through the Home Assistant host.
+
+To use the host IP in the integration's *Login service URL*, open the add-on's
+Network settings, assign a host port to `3000/tcp`, save and restart the add-on.
+For example, if you choose 3000, enter `http://<ha-ip>:3000`. Use a trusted
+network only. The API accepts credentials over plain HTTP.
+
+If you previously saved a port mapping, check the Network settings after updating.
+Clear the host port and restart to disable host access. If you set `worker_url`
+to the host address, clear that option too so the internal URL is used.
+
 ## Options
 
 | Option | Default | Meaning |
@@ -42,7 +82,12 @@ automatic mode works from any device, including the phone.
 | `reload_probe` | true | Reload the entry on every check to surface a dead token. Costs a few seconds of unavailability per check. |
 | `remote_commands` | false | Value submitted in the "remote commands" step. `true` leads to the OTP step (SMS + PIN) which cannot be automated; the flow then stays open for you to finish in the UI. |
 | `login_timeout_seconds` | 90 | Timeout for one browser login. |
-| `log_level` | info | `debug` logs every URL the browser sees (query values masked). |
+| `reauth_cooldown_hours` | 12 | Default pause after failed automatic login (1–168 hours). |
+| `max_login_attempts` | 3 | Maximum accepted requests per rolling window (1–100). |
+| `login_rate_limit_minutes` | 15 | Length of the rolling window (1–1440 minutes). |
+| `language` | en | Notification heading and guidance (en, nl or de). Technical details remain in English. |
+| `log_level` | info | `debug` logs browser hostnames. |
+| `debug_enabled` | false | Save sensitive diagnostics on login failure. |
 | `worker_url` | auto | URL Home Assistant Core uses to reach the worker. Defaults to the add-on's internal hostname. |
 | `ha_url`, `ha_token` | Supervisor | Override for development outside the Supervisor. |
 | `mqtt_*` | Supervisor | Override the broker; by default the Mosquitto add-on's credentials are used. |
@@ -59,6 +104,16 @@ Device *Stellantis Token Keeper*:
 | `sensor.stellantis_token_keeper_letzter_browser_login` | time of the last successful browser login |
 | `sensor.stellantis_token_keeper_letzte_meldung` | last result as text, full status as attributes |
 
+Additional diagnostics use these keys in MQTT state and `GET /status`:
+
+| Key | Meaning |
+|---|---|
+| `worker_available` | HTTP worker started and listening |
+| `consecutive_failures` | Failed automatic attempts since the last success |
+| `cooldown_active` | Automatic retries paused |
+| `next_retry` | Earliest permitted retry in UTC, empty when idle |
+| `last_error` | Last automatic re-authentication error since startup |
+
 Build your notification automation on the `problem` binary sensor.
 
 ## HTTP API
@@ -73,9 +128,10 @@ Build your notification automation on the `problem` binary sensor.
 ## Troubleshooting
 
 - **Login fails with "IdP rejected the login"**: wrong credentials, or Stellantis asks
-  for something new on the login page. With `log_level: debug` a screenshot and the page
-  source of the last page are written to `/data/oauth_debug/`.
-- **"cannot be completed automatically" at step `otp`**: `remote_commands` is `true`.
+  for something new on the login page. Only with `debug_enabled: true` a screenshot and the page
+  source of the last page are written to `/data/oauth_debug/`. These files may
+  contain secrets. Disable capture after troubleshooting and remove old files manually.
+- **MFA required (otp)**: `remote_commands` is `true`.
   Finish the SMS step in Settings → Integrations, or set the option to `false`.
 - **Watchdog reports "not an auth problem"**: the entry failed for another reason
   (Stellantis backend down, network). Nothing is changed; check the integration's log.

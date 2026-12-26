@@ -8,8 +8,9 @@ Home Assistant add-on for users of the HACS integration
    e-mail and password to a login service that drives the Stellantis web login in a
    headless browser and returns the OAuth code. The public service runs on a free
    Render.com instance and is frequently unavailable. This add-on provides the same
-   HTTP API on your own Home Assistant host: enter `http://<ha-ip>:3000` as
-   *Login service URL* in the integration's re-authentication dialog.
+   HTTP API inside Home Assistant. Automatic re-authentication uses the internal
+   network. Host access is disabled by default. See [network settings](stellantis_token_keeper/DOCS.md#network-settings)
+   for manual setup.
 
 2. **Watchdog with automatic re-authentication.** Stellantis invalidates the refresh
    token roughly every week. The integration then silently keeps showing stale data
@@ -18,8 +19,15 @@ Home Assistant add-on for users of the HACS integration
    using the credentials from the add-on options. The result is published as MQTT
    sensors, so you can build notifications on top.
 
-Your credentials stay on your host. Nothing is sent anywhere except to Stellantis'
-own login pages.
+## Upgrading from 0.1.4
+
+- Host port 3000 is now opt-in. If the integration uses the host IP, review
+  [network settings](stellantis_token_keeper/DOCS.md#network-settings) before updating.
+- Automatic login failures pause retries across restarts. Check the
+  [retry policy](stellantis_token_keeper/DOCS.md#retry-timing) before changing credentials.
+- Diagnostic screenshots and HTML are off by default. Existing captures in
+  `/data/oauth_debug/` are not deleted. Treat those files as sensitive.
+- Set `language` to `nl` or `de` for Dutch or German notification guidance.
 
 ## Installation
 

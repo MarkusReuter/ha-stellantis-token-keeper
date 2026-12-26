@@ -69,6 +69,7 @@ async def run(args) -> int:
             return 0
 
         await worker.start()
+        status.available(True)
         stop = asyncio.Event()
         loop = asyncio.get_running_loop()
         for sig in (signal.SIGTERM, signal.SIGINT):
@@ -82,6 +83,7 @@ async def run(args) -> int:
             await stop.wait()
         finally:
             task.cancel()
+            status.available(False)
             await worker.stop()
             if publisher:
                 publisher.close()

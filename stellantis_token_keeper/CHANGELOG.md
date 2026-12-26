@@ -1,3 +1,12 @@
+## 0.1.5
+
+- Make host port 3000 optional and check the worker through Docker HEALTHCHECK.
+- Validate Stellantis login URLs and callbacks, limit requests and remove wildcard CORS.
+- Disable sensitive browser captures by default and reduce login logging.
+- Persist retry timing and expose worker and retry diagnostics via MQTT.
+- Add Dutch settings, localized notification guidance and automated build checks.
+- Install libatomic1 before Playwright starts so its bundled Node runtime can load libatomic.so.1.
+
 ## 0.1.4
 
 - Clear error when the integration is too old for the 'Login service URL' field (< 2026.9.1)

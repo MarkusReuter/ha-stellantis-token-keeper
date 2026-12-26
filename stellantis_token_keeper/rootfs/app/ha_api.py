@@ -15,7 +15,10 @@ _LOGGER = logging.getLogger(__name__)
 
 
 class HaApiError(RuntimeError):
-    pass
+    def __init__(self, message, status=None, retry_after=None):
+        super().__init__(message)
+        self.status = status
+        self.retry_after = retry_after
 
 
 class HaApi:
@@ -70,11 +73,13 @@ class HaApi:
                                              timeout=aiohttp.ClientTimeout(total=timeout)) as resp:
                 text = await resp.text()
                 if resp.status >= 400:
-                    raise HaApiError(f"{method} {path} -> HTTP {resp.status}: {text[:300]}")
+                    detail = " (oauth_code_url)" if "oauth_code_url" in text else ""
+                    raise HaApiError(f"{method} {path} -> HTTP {resp.status}{detail}",
+                                     resp.status, resp.headers.get("Retry-After"))
                 if not text:
                     return None
                 return await resp.json(content_type=None)
-        except aiohttp.ClientError as err:
+        except (aiohttp.ClientError, asyncio.TimeoutError) as err:
             raise HaApiError(f"{method} {path} failed: {err}") from err
 
     # --- config entries -------------------------------------------------

@@ -1,0 +1,48 @@
+configuration:
+  email:
+    name: E-mailadres
+    description: Laat dit leeg als je alleen de loginservice gebruikt.
+  password:
+    name: Wachtwoord van je Stellantis-account
+  check_interval_hours:
+    name: Tijd tussen controles (uren)
+  reload_probe:
+    name: Integratie opnieuw laden bij elke controle
+    description: Hiermee wordt een verlopen token zichtbaar. De integratie is kort niet beschikbaar.
+  remote_commands:
+    name: Opdrachten op afstand
+    description: Hiervoor kan handmatige verificatie per sms nodig zijn.
+  login_timeout_seconds:
+    name: Wachttijd voor de browser (seconden)
+  reauth_cooldown_hours:
+    name: Wachttijd na mislukte aanmelding (uren)
+  max_login_attempts:
+    name: Maximaal aantal loginverzoeken per periode
+    description: Geldt voor alle gebruikers van deze loginservice samen.
+  login_rate_limit_minutes:
+    name: Periode voor de verzoeklimiet (minuten)
+  language:
+    name: Taal van de meldingen
+    description: Kies nl voor Nederlands, de voor Duits of en voor Engels.
+  debug_enabled:
+    name: Diagnostische bestanden opslaan
+    description: Schermafbeeldingen en HTML kunnen gevoelige gegevens bevatten. Alleen tijdelijk inschakelen.
+  log_level:
+    name: Logniveau
+  worker_url:
+    name: Adres van de loginservice
+    description: Laat dit leeg om het interne adres van de app te gebruiken.
+  ha_url:
+    name: Adres van Home Assistant
+  ha_token:
+    name: Toegangstoken voor Home Assistant
+  mqtt_host:
+    name: MQTT-server
+  mqtt_port:
+    name: MQTT-poort
+  mqtt_username:
+    name: MQTT-gebruikersnaam
+  mqtt_password:
+    name: MQTT-wachtwoord
+network:
+  3000/tcp: Optionele hostpoort voor de loginservice. Laat leeg voor intern gebruik.
