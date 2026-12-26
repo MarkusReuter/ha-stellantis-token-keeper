@@ -2,7 +2,7 @@
 
 bashio::log.info "=== Stellantis Token Keeper ==="
 
-mkdir -p /data/oauth_debug
+umask 077
 
 # MQTT broker from the Supervisor (Mosquitto add-on), unless set in the options.
 if bashio::config.has_value 'mqtt_host'; then

@@ -49,19 +49,10 @@ async def run(args) -> int:
         log.warning("No Stellantis credentials configured - worker works, automatic re-authentication does not")
 
     status = Status(VERSION)
-    publisher = None
-    if settings.mqtt:
-        try:
-            publisher = MqttPublisher(settings.mqtt.host, settings.mqtt.port, settings.mqtt.username,
-                                      settings.mqtt.password, VERSION)
-        except Exception as err:  # noqa: BLE001
-            log.warning("MQTT disabled: %s", err)
-    status.attach(publisher)
-
     async with aiohttp.ClientSession() as session:
         ha = HaApi(settings.ha_url, settings.ha_token, session)
-        watchdog = Watchdog(settings, ha, status)
         worker = LoginWorker(settings, status)
+        watchdog = Watchdog(settings, ha, status, worker)
         worker.app.add_routes([web.post("/check", _make_check_handler(watchdog))])
 
         if args.check:
@@ -69,6 +60,17 @@ async def run(args) -> int:
             return 0
 
         await worker.start()
+        status.available(True)
+        publisher = None
+        if settings.mqtt:
+            try:
+                publisher = MqttPublisher(settings.mqtt.host, settings.mqtt.port, settings.mqtt.username,
+                                          settings.mqtt.password, VERSION,
+                                          watchdog.trigger, settings.language)
+            except Exception as err:  # noqa: BLE001
+                log.warning("MQTT disabled: %s", err)
+        status.attach(publisher)
+
         stop = asyncio.Event()
         loop = asyncio.get_running_loop()
         for sig in (signal.SIGTERM, signal.SIGINT):
@@ -82,6 +84,8 @@ async def run(args) -> int:
             await stop.wait()
         finally:
             task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            status.available(False)
             await worker.stop()
             if publisher:
                 publisher.close()

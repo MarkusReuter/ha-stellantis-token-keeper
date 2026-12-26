@@ -9,6 +9,7 @@ Entities (device "Stellantis Token Keeper"):
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import threading
@@ -17,6 +18,12 @@ from datetime import datetime, timezone
 _LOGGER = logging.getLogger(__name__)
 
 PREFIX = "stellantis_token_keeper"
+BUTTONS = {
+    "check_now": ("Check now", "Controle nu uitvoeren", "Jetzt prüfen"),
+    "test_login": ("Test login", "Login testen", "Anmeldung testen"),
+    "force_reauth": ("Force re-authentication", "Herauthenticatie forceren", "Erneut anmelden"),
+}
+TOPICS = {f"{PREFIX}/command/{key}": key for key in BUTTONS}
 DEVICE = {
     "identifiers": [PREFIX],
     "name": "Stellantis Token Keeper",
@@ -35,6 +42,7 @@ class Status:
     def __init__(self, version: str):
         self.version = version
         self.started = _now()
+        self.last_action = None
         self.last_check: str | None = None
         self.last_check_ok: bool | None = None
         self.last_message: str = "not checked yet"
@@ -46,11 +54,33 @@ class Status:
         self.last_login_seconds: float | None = None
         self.login_ok_count = 0
         self.login_fail_count = 0
+        self.worker_retry: int | None = None
+        self.worker_available = False
+        self.failures = 0
+        self.retry_at: str | None = None
+        self.last_error: str | None = None
         self._publisher: MqttPublisher | None = None
         self._lock = threading.Lock()
 
     def attach(self, publisher: "MqttPublisher | None") -> None:
         self._publisher = publisher
+        self._publish()
+
+    def timer(self, until: float, failures: int):
+        with self._lock:
+            self.retry_at = (datetime.fromtimestamp(until, timezone.utc).isoformat(timespec="seconds")
+                             if until else None)
+            self.failures = failures
+        self._publish()
+
+    def available(self, ready: bool):
+        with self._lock:
+            self.worker_available = ready
+        self._publish()
+
+    def action_result(self, action: str, message: str):
+        with self._lock:
+            self.last_action = f"{action}: {message}"[:250]
         self._publish()
 
     def check_result(self, ok: bool, message: str) -> None:
@@ -64,6 +94,8 @@ class Status:
         with self._lock:
             if ok:
                 self.last_reauth = _now()
+            if not ok:
+                self.last_error = message[:250]
             self.last_reauth_ok = ok
             self.last_reauth_message = message[:250]
         self._publish()
@@ -83,6 +115,12 @@ class Status:
         with self._lock:
             return {
                 "version": self.version,
+                "last_action": self.last_action,
+                "worker_available": "ON" if self.worker_available else "OFF",
+                "consecutive_failures": self.failures,
+                "cooldown_active": "ON" if self.retry_at else "OFF",
+                "next_retry": self.retry_at,
+                "last_error": self.last_error,
                 "started": self.started,
                 "problem": "ON" if self.last_check_ok is False else "OFF",
                 "last_check": self.last_check,
@@ -104,19 +142,30 @@ class Status:
 
 
 class MqttPublisher:
-    def __init__(self, host: str, port: int, username: str | None, password: str | None, version: str):
+    def __init__(self, host: str, port: int, username: str | None, password: str | None, version: str,
+                 callback, language: str):
         import paho.mqtt.client as mqtt
 
         self._client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=PREFIX)
         if username:
             self._client.username_pw_set(username, password)
         self._client.will_set(f"{PREFIX}/availability", "offline", retain=True)
+        self._loop = asyncio.get_running_loop()
+        self._callback = callback
+        self._language = language
+        self._client.on_message = self._on_message
         self._client.on_connect = self._on_connect
         self._version = version
         self._state_topic = f"{PREFIX}/state"
         self._connected = False
+        self._latest = None
         self._client.connect_async(host, port, keepalive=60)
         self._client.loop_start()
+
+    def _on_message(self, client, userdata, message):
+        action = TOPICS.get(message.topic)
+        if action and not message.retain and not message.dup and message.payload == b"PRESS":
+            self._loop.call_soon_threadsafe(self._callback, action)
 
     def _on_connect(self, client, userdata, flags, reason_code, properties=None) -> None:
         if reason_code != 0:
@@ -124,7 +173,10 @@ class MqttPublisher:
             return
         self._connected = True
         _LOGGER.info("MQTT connected, publishing discovery")
+        client.subscribe([(topic, 0) for topic in TOPICS])
         self._publish_discovery()
+        if self._latest is not None:
+            self.publish_state(self._latest)
         client.publish(f"{PREFIX}/availability", "online", retain=True)
 
     def _discovery(self, component: str, key: str, name: str, extra: dict) -> None:
@@ -139,9 +191,25 @@ class MqttPublisher:
                        "support_url": "https://github.com/MarkusReuter/ha-stellantis-token-keeper"},
             **extra,
         }
+        if component == "button":
+            del payload["state_topic"]
         self._client.publish(f"homeassistant/{component}/{PREFIX}/{key}/config", json.dumps(payload), retain=True)
 
     def _publish_discovery(self) -> None:
+        language = {"nl": 1, "de": 2}.get(self._language, 0)
+        for topic, key in TOPICS.items():
+            self._discovery("button", key, BUTTONS[key][language],
+                            {"command_topic": topic, "payload_press": "PRESS", "retain": False})
+        for kind, key, label, attrs in (
+            ("sensor", "last_action", "Last action", {}),
+            ("binary_sensor", "worker_available", "Login worker", {"device_class": "connectivity"}),
+            ("binary_sensor", "cooldown_active", "Cooldown active", {}),
+            ("sensor", "consecutive_failures", "Consecutive re-authentication failures", {}),
+            ("sensor", "next_retry", "Next retry allowed", {"device_class": "timestamp"}),
+            ("sensor", "last_error", "Last re-authentication error", {}),
+        ):
+            self._discovery(kind, key, label, {"entity_category": "diagnostic",
+                            "value_template": "{{ value_json." + key + " }}", **attrs})
         self._discovery("binary_sensor", "problem", "Problem",
                         {"device_class": "problem", "value_template": "{{ value_json.problem }}"})
         self._discovery("sensor", "last_check", "Letzte Prüfung",
@@ -157,6 +225,7 @@ class MqttPublisher:
                          "json_attributes_topic": self._state_topic})
 
     def publish_state(self, state: dict) -> None:
+        self._latest = state
         if not self._connected:
             return
         self._client.publish(self._state_topic, json.dumps(state), retain=True)
